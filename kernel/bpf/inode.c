@@ -753,7 +753,7 @@ static int bpf_show_options(struct seq_file *m, struct dentry *root)
 					info.btf, info.prog_t, "BPF_PROG_TYPE_",
 					opts->delegate_progs, mask);
 
-		mask = (1ULL << __MAX_BPF_ATTACH_TYPE) - 1;
+		mask = __MAX_BPF_ATTACH_TYPE >= 64 ? ~0ULL : ((1ULL << __MAX_BPF_ATTACH_TYPE) - 1);
 		seq_print_delegate_opts(m, "delegate_attachs",
 					info.btf, info.attach_t, "BPF_",
 					opts->delegate_attachs, mask);

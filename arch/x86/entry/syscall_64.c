@@ -2,12 +2,16 @@
 /* 64-bit system call dispatch */
 
 #include <linux/linkage.h>
+#include <linux/bpf-cgroup.h>
 #include <linux/sys.h>
 #include <linux/cache.h>
 #include <linux/syscalls.h>
 #include <linux/entry-common.h>
 #include <linux/nospec.h>
 #include <asm/syscall.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/gfp.h>
 
 #define __SYSCALL(nr, sym) extern long __x64_##sym(const struct pt_regs *);
 #define __SYSCALL_NORETURN(nr, sym) extern long __noreturn __x64_##sym(const struct pt_regs *);
@@ -58,12 +62,43 @@ static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
 	 */
 	unsigned int unr = nr;
 
+	bool ret = false;
+	__u8 resolve_ptr_regs = 0;
+	char scratch[4096];
+	bool eps_enter = cgroup_bpf_enabled(CGROUP_SYSCALL_ENTER);
+	bool eps_exit = cgroup_bpf_enabled(CGROUP_SYSCALL_EXIT);
+
+	/*
+	 * The scratch buffer masquerades as user memory for the duration of
+	 * this syscall (see kuser_access_ok()). It must stay valid across the
+	 * entry hook, the syscall itself, and the exit hook, so set the window
+	 * up front whenever either hook is active and only tear it down once
+	 * the exit hook has run. Otherwise the exit program sees a NULL
+	 * ctx->scratch and faults on the first access.
+	 */
+	if (eps_enter || eps_exit) {
+		current->kuser_space_start = (unsigned long)&scratch[0];
+		current->kuser_space_end = current->kuser_space_start + sizeof(scratch);
+	}
+
+	if (eps_enter)
+		__cgroup_bpf_run_filter_syscall_enter(regs, &nr, &resolve_ptr_regs);
+
 	if (likely(unr < NR_syscalls)) {
 		unr = array_index_nospec(unr, NR_syscalls);
 		regs->ax = x64_sys_call(regs, unr);
-		return true;
+		ret = true;
 	}
-	return false;
+
+	if (eps_exit)
+		__cgroup_bpf_run_filter_syscall_exit(regs, &nr, &resolve_ptr_regs);
+
+	if (eps_enter || eps_exit) {
+		current->kuser_space_start = 0;
+		current->kuser_space_end = 0;
+	}
+
+	return ret;
 }
 
 static __always_inline bool do_syscall_x32(struct pt_regs *regs, int nr)

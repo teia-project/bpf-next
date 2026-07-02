@@ -92,8 +92,7 @@ static void bpf_token_show_fdinfo(struct seq_file *m, struct file *filp)
 	else
 		seq_printf(m, "allowed_progs:\t0x%llx\n", token->allowed_progs);
 
-	BUILD_BUG_ON(__MAX_BPF_ATTACH_TYPE >= 64);
-	mask = BIT_ULL(__MAX_BPF_ATTACH_TYPE) - 1;
+	mask = __MAX_BPF_ATTACH_TYPE >= 64 ? ~0ULL : (BIT_ULL(__MAX_BPF_ATTACH_TYPE) - 1);
 	if ((token->allowed_attachs & mask) == mask)
 		seq_printf(m, "allowed_attachs:\tany\n");
 	else

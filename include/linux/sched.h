@@ -1637,6 +1637,11 @@ struct task_struct {
 	struct user_event_mm		*user_event_mm;
 #endif
 
+
+        // todo(oli): ifdef guard
+        unsigned long kuser_space_start;
+        unsigned long kuser_space_end;
+
 #ifdef CONFIG_UNWIND_USER
 	struct unwind_task_info		unwind_info;
 #endif
