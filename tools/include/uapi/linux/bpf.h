@@ -6919,6 +6919,19 @@ struct bpf_sock_addr {
 	__bpf_md_ptr(struct bpf_sock *, sk);
 };
 
+/*
+ * Return values for BPF_PROG_TYPE_CGROUP_SYSCALL (EPS) programs. A single
+ * 0..3 space is shared across both hooks (the verifier reserves this range).
+ * The entry hook honors {PASS, EXIT} anything else defaults to PASS. The exit
+ * hook honors {CONTINUE, AGAIN} anything else defaults to CONTINUE.
+ */
+enum {
+	BPF_SYSCALL_PASS	= 0,	/* entry: proceed with the system call */
+	BPF_SYSCALL_EXIT	= 1,	/* entry: skip the syscall, return to userspace */
+	BPF_SYSCALL_CONTINUE	= 2,	/* exit:  return to userspace */
+	BPF_SYSCALL_AGAIN	= 3,	/* exit:  re-invoke the system call body */
+};
+
 struct bpf_cg_syscall_enter {
 	unsigned int nr;
 	// these are the syscall arguments, e.g. in x64 this would be

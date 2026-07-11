@@ -54,17 +54,26 @@ long x32_sys_call(const struct pt_regs *regs, unsigned int nr)
 }
 #endif
 
+/*
+ * Upper bound on how many times an EPS exit program may request that the
+ * syscall body be re-run via BPF_SYSCALL_AGAIN. Only CAP_SYS_ADMIN can load
+ * EPS programs, but a bound keeps a buggy program from wedging the syscall
+ * path in an unbounded in-kernel loop.
+ */
+#define EPS_SYSCALL_AGAIN_MAX 1024
+
 static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
 {
 	/*
 	 * Convert negative numbers to very high and thus out of range
 	 * numbers for comparisons.
 	 */
-	unsigned int unr = nr;
+	unsigned int unr;
 
 	bool ret = false;
 	__u8 resolve_ptr_regs = 0;
 	char scratch[4096];
+	int enter_ret = BPF_SYSCALL_PASS;
 	bool eps_enter = cgroup_bpf_enabled(CGROUP_SYSCALL_ENTER);
 	bool eps_exit = cgroup_bpf_enabled(CGROUP_SYSCALL_EXIT);
 
@@ -82,16 +91,49 @@ static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
 	}
 
 	if (eps_enter)
-		__cgroup_bpf_run_filter_syscall_enter(regs, &nr, &resolve_ptr_regs);
+		enter_ret = __cgroup_bpf_run_filter_syscall_enter(regs, &nr,
+								  &resolve_ptr_regs);
 
-	if (likely(unr < NR_syscalls)) {
-		unr = array_index_nospec(unr, NR_syscalls);
-		regs->ax = x64_sys_call(regs, unr);
+	/*
+	 * BPF_SYSCALL_EXIT from the entry hook means the program either rejected
+	 * the call or fully implemented it in eBPF (it has set ctx->ret, i.e.
+	 * regs->ax, already). Skip the kernel syscall body and the exit hook and
+	 * return straight to userspace */
+	if (enter_ret == BPF_SYSCALL_EXIT) {
 		ret = true;
-	}
+	} else {
+		int again = 0;
 
-	if (eps_exit)
-		__cgroup_bpf_run_filter_syscall_exit(regs, &nr, &resolve_ptr_regs);
+		/*
+		 * Recompute the dispatch index AFTER the entry hook so a program
+		 * that rewrote ctx->nr switches which syscall runs */
+		unr = nr;
+		if (likely(unr < NR_syscalls)) {
+			unr = array_index_nospec(unr, NR_syscalls);
+			regs->ax = x64_sys_call(regs, unr);
+			ret = true;
+		}
+
+		/*
+		 * While the exit hook returns BPF_SYSCALL_AGAIN, re-invoke the
+		 * syscall body (re-reading ctx->nr each time) so the logic of
+		 * multiple system calls can run in a single user<->kernel
+		 * transition, The loop is bounded to keep a
+		 * buggy program from wedging the syscall path.
+		 */
+		while (eps_exit &&
+		       __cgroup_bpf_run_filter_syscall_exit(regs, &nr,
+							    &resolve_ptr_regs) ==
+			       BPF_SYSCALL_AGAIN &&
+		       ++again <= EPS_SYSCALL_AGAIN_MAX) {
+			unr = nr;
+			if (likely(unr < NR_syscalls)) {
+				unr = array_index_nospec(unr, NR_syscalls);
+				regs->ax = x64_sys_call(regs, unr);
+				ret = true;
+			}
+		}
+	}
 
 	if (eps_enter || eps_exit) {
 		current->kuser_space_start = 0;

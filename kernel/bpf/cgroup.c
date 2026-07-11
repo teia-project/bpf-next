@@ -92,6 +92,42 @@ bpf_prog_run_array_cg(const struct cgroup_bpf *cgrp,
 	return run_ctx.retval;
 }
 
+/*
+ * EPS variant of bpf_prog_run_array_cg(): returns the raw return value of the
+ * (most-specific) effective program rather than collapsing it to 0/-EPERM. EPS
+ * needs the full BPF_SYSCALL_* code (0..3) to decide the fate of the system
+ * call, so the standard allow/deny collapse cannot be used. cgroup effective
+ * arrays run most-specific last, so the last program's return value wins.
+ * Returns BPF_SYSCALL_PASS (0) when no program is attached for @atype, which is
+ * the safe default for both hooks (entry proceeds, exit continues).
+ */
+static __always_inline int
+bpf_prog_run_array_cg_syscall(const struct cgroup_bpf *cgrp,
+			      enum cgroup_bpf_attach_type atype,
+			      const void *ctx)
+{
+	const struct bpf_prog_array_item *item;
+	const struct bpf_prog *prog;
+	const struct bpf_prog_array *array;
+	struct bpf_run_ctx *old_run_ctx;
+	struct bpf_cg_run_ctx run_ctx;
+	u32 func_ret = BPF_SYSCALL_PASS;
+
+	run_ctx.retval = 0;
+	rcu_read_lock_dont_migrate();
+	array = rcu_dereference(cgrp->effective[atype]);
+	item = &array->items[0];
+	old_run_ctx = bpf_set_run_ctx(&run_ctx.run_ctx);
+	while ((prog = READ_ONCE(item->prog))) {
+		run_ctx.prog_item = item;
+		func_ret = bpf_prog_run(prog, ctx);
+		item++;
+	}
+	bpf_reset_run_ctx(old_run_ctx);
+	rcu_read_unlock_migrate();
+	return func_ret;
+}
+
 unsigned int __cgroup_bpf_run_lsm_sock(const void *ctx,
 				       const struct bpf_insn *insn)
 {
@@ -2239,8 +2275,7 @@ static int __cgroup_bpf_run_filter_syscall_generic(
 
 	rcu_read_lock();
 	struct cgroup *cgrp = task_dfl_cgroup(current);
-	ret = bpf_prog_run_array_cg(&cgrp->bpf, atype, &ctx, 
-		bpf_prog_run, 0, NULL);
+	ret = bpf_prog_run_array_cg_syscall(&cgrp->bpf, atype, &ctx);
 	rcu_read_unlock();
 
         // fix up the registers that contain kernel pointers
