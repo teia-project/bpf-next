@@ -2292,6 +2292,14 @@ static int __cgroup_bpf_run_filter_syscall_generic(
         RESOLVE_PTR_REG(5, arg5)
         RESOLVE_PTR_REG(6, ret)
 
+        /*
+         * The bitmask is shared across the entry hook, the exit hook, and
+         * every BPF_SYSCALL_AGAIN iteration. Clear it now that the fixups
+         * are applied, or a later hook invocation would re-add
+         * kuser_space_start to an already-resolved register.
+         */
+        *resolve_ptr_regs = 0;
+
         return ret;
 }
 
