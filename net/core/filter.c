@@ -10675,8 +10675,34 @@ static u32 cg_syscall_convert_ctx_access(enum bpf_access_type access_type,
 				case bpf_ctx_range_till(struct bpf_cg_syscall_enter, scratch[0], scratch[4095]):
 						int off = si->off;
 						off -= offsetof(struct bpf_cg_syscall_enter, scratch[0]);
-						CG_SYSCALL_LOAD_OR_STORE(struct bpf_cg_syscall_enter, 
-								scratch[0], struct bpf_cg_syscall_enter_kern, scratch, off);
+						/*
+						 * scratch[] is a byte array in the BPF ctx but a
+						 * pointer in the kern ctx. Transfer the payload at
+						 * the program's actual access width (BPF_SIZE), not
+						 * a fixed byte, or a coalesced u16/u32/u64 access
+						 * (e.g. stowing an 8-byte pointer) is truncated to
+						 * its low byte. The base pointer load/spill stays DW.
+						 */
+						if (access_type == BPF_READ) {
+							*insn++ = BPF_LDX_MEM(BPF_DW, si->dst_reg, si->src_reg,
+									offsetof(struct bpf_cg_syscall_enter_kern, scratch));
+							*insn++ = BPF_LDX_MEM(BPF_SIZE(si->code), si->dst_reg,
+									si->dst_reg, off);
+						} else if (access_type == BPF_WRITE) {
+							int scratch_reg = BPF_REG_9;
+							if (si->src_reg == scratch_reg || si->dst_reg == scratch_reg)
+								scratch_reg--;
+							if (si->src_reg == scratch_reg || si->dst_reg == scratch_reg)
+								scratch_reg--;
+							*insn++ = BPF_STX_MEM(BPF_DW, si->dst_reg, scratch_reg,
+									offsetof(struct bpf_cg_syscall_enter_kern, tmp_reg));
+							*insn++ = BPF_LDX_MEM(BPF_DW, scratch_reg, si->dst_reg,
+									offsetof(struct bpf_cg_syscall_enter_kern, scratch));
+							*insn++ = BPF_STX_MEM(BPF_SIZE(si->code), scratch_reg,
+									si->src_reg, off);
+							*insn++ = BPF_LDX_MEM(BPF_DW, scratch_reg, si->dst_reg,
+									offsetof(struct bpf_cg_syscall_enter_kern, tmp_reg));
+						}
 						break;
 			}
 			break;

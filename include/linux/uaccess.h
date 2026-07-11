@@ -260,6 +260,74 @@ copy_to_user(void __user *to, const void *from, unsigned long n)
 #endif
 }
 
+/*
+ * EPS: single-value user access must honor the scratch buffer, exactly like
+ * copy_{to,from}_user above. The arch put_user/get_user route through
+ * access_ok(), which rejects the kernel-side scratch region (> TASK_SIZE_MAX),
+ * so a redirected output pointer (e.g. gettimeofday's tv, written via put_user)
+ * would EFAULT. When the target lies in the task's scratch window, service it
+ * with a direct kernel access instead. x86-only (guarded on do_{put,get}_user_call).
+ */
+#ifdef do_put_user_call
+#undef put_user
+#define put_user(x, ptr)						\
+({									\
+	__typeof__(*(ptr)) __user *__pu_p = (ptr);			\
+	int __pu_err;							\
+	if (kuser_access_ok((const void __user *)__pu_p, sizeof(*__pu_p))) { \
+		*(__typeof__(*__pu_p) *)(__force void *)__pu_p = (x);	\
+		__pu_err = 0;						\
+	} else {							\
+		might_fault();						\
+		__pu_err = do_put_user_call(put_user, x, __pu_p);	\
+	}								\
+	__pu_err;							\
+})
+#undef __put_user
+#define __put_user(x, ptr)						\
+({									\
+	__typeof__(*(ptr)) __user *__pu_p = (ptr);			\
+	int __pu_err;							\
+	if (kuser_access_ok((const void __user *)__pu_p, sizeof(*__pu_p))) { \
+		*(__typeof__(*__pu_p) *)(__force void *)__pu_p = (x);	\
+		__pu_err = 0;						\
+	} else {							\
+		__pu_err = do_put_user_call(put_user_nocheck, x, __pu_p); \
+	}								\
+	__pu_err;							\
+})
+#endif /* do_put_user_call */
+
+#ifdef do_get_user_call
+#undef get_user
+#define get_user(x, ptr)						\
+({									\
+	__typeof__(*(ptr)) __user *__gu_p = (ptr);			\
+	int __gu_err;							\
+	if (kuser_access_ok((const void __user *)__gu_p, sizeof(*__gu_p))) { \
+		(x) = *(__typeof__(*__gu_p) *)(__force void *)__gu_p;	\
+		__gu_err = 0;						\
+	} else {							\
+		might_fault();						\
+		__gu_err = do_get_user_call(get_user, x, __gu_p);	\
+	}								\
+	__gu_err;							\
+})
+#undef __get_user
+#define __get_user(x, ptr)						\
+({									\
+	__typeof__(*(ptr)) __user *__gu_p = (ptr);			\
+	int __gu_err;							\
+	if (kuser_access_ok((const void __user *)__gu_p, sizeof(*__gu_p))) { \
+		(x) = *(__typeof__(*__gu_p) *)(__force void *)__gu_p;	\
+		__gu_err = 0;						\
+	} else {							\
+		__gu_err = do_get_user_call(get_user_nocheck, x, __gu_p); \
+	}								\
+	__gu_err;							\
+})
+#endif /* do_get_user_call */
+
 #ifndef copy_mc_to_kernel
 /*
  * Without arch opt-in this generic copy_mc_to_kernel() will not handle
