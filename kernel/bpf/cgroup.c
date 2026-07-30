@@ -114,7 +114,6 @@ bpf_prog_run_array_cg_syscall(const struct cgroup_bpf *cgrp,
 	u32 func_ret = BPF_SYSCALL_PASS;
 
 	run_ctx.retval = 0;
-	rcu_read_lock_dont_migrate();
 	array = rcu_dereference(cgrp->effective[atype]);
 	item = &array->items[0];
 	old_run_ctx = bpf_set_run_ctx(&run_ctx.run_ctx);
@@ -124,7 +123,6 @@ bpf_prog_run_array_cg_syscall(const struct cgroup_bpf *cgrp,
 		item++;
 	}
 	bpf_reset_run_ctx(old_run_ctx);
-	rcu_read_unlock_migrate();
 	return func_ret;
 }
 
@@ -2273,10 +2271,10 @@ static int __cgroup_bpf_run_filter_syscall_generic(
 	};
 	int ret;
 
-	rcu_read_lock();
+	rcu_read_lock_dont_migrate();
 	struct cgroup *cgrp = task_dfl_cgroup(current);
 	ret = bpf_prog_run_array_cg_syscall(&cgrp->bpf, atype, &ctx);
-	rcu_read_unlock();
+	rcu_read_unlock_migrate();
 
         // fix up the registers that contain kernel pointers
         // we check that the region is valid _

@@ -159,7 +159,7 @@ __copy_to_user(void __user *to, const void *from, unsigned long n)
 /// architecture unspecific override, for the region of kernel memory in this
 /// task that allows copy_from_user()
 /// todo(oli): move somewhere else
-static noinline int kuser_access_ok(const void __user *from, unsigned long n)
+static inline int kuser_access_ok(const void __user *from, unsigned long n)
 {
         if (!from) return 0;
         unsigned long start = (unsigned long)from;
