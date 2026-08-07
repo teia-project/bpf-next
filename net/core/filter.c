@@ -10697,7 +10697,7 @@ static u32 cg_syscall_convert_ctx_access(enum bpf_access_type access_type,
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, arg5, arg5);
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, ret, ret);
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, resolve_ptr_regs, resolve_ptr_regs);
-				case bpf_ctx_range_till(struct bpf_cg_syscall_enter, scratch[0], scratch[4095]): {
+				case bpf_ctx_range(struct bpf_cg_syscall_enter, scratch): {
 						/*
 						 * Scratch is now "inlined" into the kern ctx, so no need to do a ptr chase to do any lookup
 						 * Transfer at the program's actual access width
