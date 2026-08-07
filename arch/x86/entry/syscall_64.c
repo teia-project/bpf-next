@@ -3,6 +3,7 @@
 
 #include <linux/linkage.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/filter.h>
 #include <linux/sys.h>
 #include <linux/cache.h>
 #include <linux/syscalls.h>
@@ -72,27 +73,32 @@ static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
 
 	bool ret = false;
 	__u8 resolve_ptr_regs = 0;
-	char scratch[4096];
 	int enter_ret = BPF_SYSCALL_PASS;
 	bool eps_enter = cgroup_bpf_enabled(CGROUP_SYSCALL_ENTER);
 	bool eps_exit = cgroup_bpf_enabled(CGROUP_SYSCALL_EXIT);
-
-	/*
-	 * The scratch buffer masquerades as user memory for the duration of
-	 * this syscall (see kuser_access_ok()). It must stay valid across the
-	 * entry hook, the syscall itself, and the exit hook, so set the window
-	 * up front whenever either hook is active and only tear it down once
-	 * the exit hook has run. Otherwise the exit program sees a NULL
-	 * ctx->scratch and faults on the first access.
-	 */
+	struct bpf_cg_syscall_enter_kern eps_ctx;
 	if (eps_enter || eps_exit) {
-		current->kuser_space_start = (unsigned long)&scratch[0];
-		current->kuser_space_end = current->kuser_space_start + sizeof(scratch);
+		eps_ctx.nr = (unsigned int *)&nr;
+#ifdef CONFIG_X86_64
+		eps_ctx.arg0 = &regs->di;
+		eps_ctx.arg1 = &regs->si;
+		eps_ctx.arg2 = &regs->dx;
+		eps_ctx.arg3 = &regs->r10;
+		eps_ctx.arg4 = &regs->r8;
+		eps_ctx.arg5 = &regs->r9;
+		eps_ctx.ret  = &regs->ax;
+#else
+#error unsupported arch for EPS
+#endif
+		eps_ctx.resolve_ptr_regs = &resolve_ptr_regs;
+
+		current->kuser_space_start = (unsigned long)&eps_ctx.scratch[0];
+		current->kuser_space_end = current->kuser_space_start +
+					   sizeof(eps_ctx.scratch);
 	}
 
 	if (eps_enter)
-		enter_ret = __cgroup_bpf_run_filter_syscall_enter(regs, &nr,
-								  &resolve_ptr_regs);
+		enter_ret = __cgroup_bpf_run_filter_syscall_enter(&eps_ctx);
 
 	/*
 	 * BPF_SYSCALL_EXIT from the entry hook means the program either rejected
@@ -122,8 +128,7 @@ static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
 		 * buggy program from wedging the syscall path.
 		 */
 		while (eps_exit &&
-		       __cgroup_bpf_run_filter_syscall_exit(regs, &nr,
-							    &resolve_ptr_regs) ==
+		       __cgroup_bpf_run_filter_syscall_exit(&eps_ctx) ==
 			       BPF_SYSCALL_AGAIN &&
 		       ++again <= EPS_SYSCALL_AGAIN_MAX) {
 			unr = nr;

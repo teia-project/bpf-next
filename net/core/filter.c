@@ -9479,8 +9479,18 @@ static bool cg_syscall_is_valid_access(int off, int size,
 				       enum bpf_access_type type,
 				       const struct bpf_prog *prog,
 				       struct bpf_insn_access_aux *info)
-{	
-	// TODO: Implementation
+{
+	/*
+	 * TODO: still permissive and does not enforce per-field widths or
+	 * reject writes to fields that should be read-only.
+	 * This function is important and the current implementatiuon is just patchwork
+	 * at best and should be trated like that.
+	 */
+	if (off < 0 || size <= 0)
+		return false;
+	if (off > (int)sizeof(struct bpf_cg_syscall_enter) - size)
+		return false;
+
 	return true;
 }
 
@@ -10630,8 +10640,10 @@ static u32 sock_addr_convert_ctx_access(enum bpf_access_type type,
 			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(KS, KF),  \
 						scratch_reg, si->dst_reg, \
 						offsetof(KS, KF)); \
-			*insn++ = BPF_STX_MEM(BPF_FIELD_SIZEOF(S, F), \
-						scratch_reg, si->src_reg, OFF); \
+			*insn++ = BPF_RAW_INSN(BPF_CLASS(si->code) | \
+						BPF_FIELD_SIZEOF(S, F) | BPF_MEM, \
+						scratch_reg, si->src_reg, OFF, \
+						si->imm); \
 			*insn++ = BPF_LDX_MEM(BPF_DW, scratch_reg, si->dst_reg, \
 						offsetof(KS, tmp_reg)); \
 		} \
@@ -10672,38 +10684,25 @@ static u32 cg_syscall_convert_ctx_access(enum bpf_access_type access_type,
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, arg5, arg5);
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, ret, ret);
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, resolve_ptr_regs, resolve_ptr_regs);
-				case bpf_ctx_range_till(struct bpf_cg_syscall_enter, scratch[0], scratch[4095]):
-						int off = si->off;
-						off -= offsetof(struct bpf_cg_syscall_enter, scratch[0]);
+				case bpf_ctx_range_till(struct bpf_cg_syscall_enter, scratch[0], scratch[4095]): {
 						/*
-						 * scratch[] is a byte array in the BPF ctx but a
-						 * pointer in the kern ctx. Transfer the payload at
-						 * the program's actual access width (BPF_SIZE), not
-						 * a fixed byte, or a coalesced u16/u32/u64 access
-						 * (e.g. stowing an 8-byte pointer) is truncated to
-						 * its low byte. The base pointer load/spill stays DW.
+						 * Scratch is now "inlined" into the kern ctx, so no need to do a ptr chase to do any lookup
+						 * Transfer at the program's actual access width
+						 * (BPF_SIZE), so a coalesced u16/u32/u64 access
+						 * is not truncated to its low byte.
 						 */
+						int koff = offsetof(struct bpf_cg_syscall_enter_kern, scratch)
+							 + si->off
+							 - offsetof(struct bpf_cg_syscall_enter, scratch[0]);
+
 						if (access_type == BPF_READ) {
-							*insn++ = BPF_LDX_MEM(BPF_DW, si->dst_reg, si->src_reg,
-									offsetof(struct bpf_cg_syscall_enter_kern, scratch));
-							*insn++ = BPF_LDX_MEM(BPF_SIZE(si->code), si->dst_reg,
-									si->dst_reg, off);
+							*insn++ = BPF_LDX_MEM(BPF_SIZE(si->code),
+									si->dst_reg, si->src_reg, koff);
 						} else if (access_type == BPF_WRITE) {
-							int scratch_reg = BPF_REG_9;
-							if (si->src_reg == scratch_reg || si->dst_reg == scratch_reg)
-								scratch_reg--;
-							if (si->src_reg == scratch_reg || si->dst_reg == scratch_reg)
-								scratch_reg--;
-							*insn++ = BPF_STX_MEM(BPF_DW, si->dst_reg, scratch_reg,
-									offsetof(struct bpf_cg_syscall_enter_kern, tmp_reg));
-							*insn++ = BPF_LDX_MEM(BPF_DW, scratch_reg, si->dst_reg,
-									offsetof(struct bpf_cg_syscall_enter_kern, scratch));
-							*insn++ = BPF_STX_MEM(BPF_SIZE(si->code), scratch_reg,
-									si->src_reg, off);
-							*insn++ = BPF_LDX_MEM(BPF_DW, scratch_reg, si->dst_reg,
-									offsetof(struct bpf_cg_syscall_enter_kern, tmp_reg));
+							*insn++ = BPF_EMIT_STORE(BPF_SIZE(si->code), si, koff);
 						}
 						break;
+					}
 			}
 			break;
 		default:

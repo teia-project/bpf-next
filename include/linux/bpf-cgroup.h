@@ -153,18 +153,10 @@ int __cgroup_bpf_run_filter_getsockopt_kern(struct sock *sk, int level,
 					    int optname, void *optval,
 					    int *optlen, int retval);
 
+struct bpf_cg_syscall_enter_kern;
 
-int __cgroup_bpf_run_filter_syscall_enter(
-        struct pt_regs *regs, 
-        unsigned int *nr, 
-        __u8 *resolve_ptr_regs
-);
-
-int __cgroup_bpf_run_filter_syscall_exit(
-        struct pt_regs *regs, 
-        unsigned int *nr,
-        __u8 *resolve_ptr_regs
-);
+int __cgroup_bpf_run_filter_syscall_enter(struct bpf_cg_syscall_enter_kern *ctx);
+int __cgroup_bpf_run_filter_syscall_exit(struct bpf_cg_syscall_enter_kern *ctx);
 
 static inline enum bpf_cgroup_storage_type cgroup_storage_type(
 	struct bpf_map *map)
@@ -431,10 +423,10 @@ static inline bool cgroup_bpf_sock_enabled(struct sock *sk,
 })
 
 
-#define BPF_CGROUP_RUN_PROG_SYSCALL_ENTER(regs, nr, resolve_ptr_regs) \
+#define BPF_CGROUP_RUN_PROG_SYSCALL_ENTER(ctx)				       \
 	({								       \
                 if (cgroup_bpf_enabled(CGROUP_SYSCALL_ENTER)) {	               \
-                        __cgroup_bpf_run_filter_syscall_enter(regs, nr, resolve_ptr_regs);  \
+                        __cgroup_bpf_run_filter_syscall_enter(ctx);	       \
                 }					                       \
         })
 
@@ -535,7 +527,7 @@ static inline int bpf_percpu_cgroup_storage_update(struct bpf_map *map,
 					    optlen, retval) ({ retval; })
 #define BPF_CGROUP_RUN_PROG_SETSOCKOPT(sock, level, optname, optval, optlen, \
 				       kernel_optval) ({ 0; })
-#define BPF_CGROUP_RUN_PROG_SYSCALL_ENTER(regs, nr) ({ 0; })
+#define BPF_CGROUP_RUN_PROG_SYSCALL_ENTER(ctx) ({ 0; })
 #define BPF_CGROUP_RUN_PROG_SYSCALL_EXIT() ({ 0; })
 
 #endif /* CONFIG_CGROUP_BPF */

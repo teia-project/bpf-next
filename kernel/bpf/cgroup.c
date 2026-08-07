@@ -102,19 +102,16 @@ bpf_prog_run_array_cg(const struct cgroup_bpf *cgrp,
  * the safe default for both hooks (entry proceeds, exit continues).
  */
 static __always_inline int
-bpf_prog_run_array_cg_syscall(const struct cgroup_bpf *cgrp,
-			      enum cgroup_bpf_attach_type atype,
+bpf_prog_run_array_cg_syscall(const struct bpf_prog_array *array,
 			      const void *ctx)
 {
 	const struct bpf_prog_array_item *item;
 	const struct bpf_prog *prog;
-	const struct bpf_prog_array *array;
 	struct bpf_run_ctx *old_run_ctx;
 	struct bpf_cg_run_ctx run_ctx;
 	u32 func_ret = BPF_SYSCALL_PASS;
 
 	run_ctx.retval = 0;
-	array = rcu_dereference(cgrp->effective[atype]);
 	item = &array->items[0];
 	old_run_ctx = bpf_set_run_ctx(&run_ctx.run_ctx);
 	while ((prog = READ_ONCE(item->prog))) {
@@ -2245,87 +2242,90 @@ int __cgroup_bpf_run_filter_getsockopt_kern(struct sock *sk, int level,
 #endif
 
 
-static int __cgroup_bpf_run_filter_syscall_generic(
-        enum cgroup_bpf_attach_type atype,
-        struct pt_regs *regs, 
-        unsigned int *nr, 
-        __u8 *resolve_ptr_regs
-) {
-        unsigned long kuser_space_start = current->kuser_space_start;
-
-	struct bpf_cg_syscall_enter_kern ctx = {
-		.nr = nr,
-                #ifdef CONFIG_X86_64
-                        .arg0 = &regs->di,
-                        .arg1 = &regs->si,
-                        .arg2 = &regs->dx,
-                        .arg3 = &regs->r10,
-                        .arg4 = &regs->r8,
-                        .arg5 = &regs->r9,
-                        .ret = &regs->ax,
-                #else
-                        #error unsupported arch for EPS
-                #endif
-                .scratch = (char *)kuser_space_start,
-                .resolve_ptr_regs = resolve_ptr_regs,
-	};
+static noinline int eps_run_hooks(const struct bpf_prog_array *array,
+				  struct bpf_cg_syscall_enter_kern *ctx)
+{
+	unsigned long kuser_space_start;
+	__u8 mask;
 	int ret;
 
-	rcu_read_lock_dont_migrate();
-	struct cgroup *cgrp = task_dfl_cgroup(current);
-	ret = bpf_prog_run_array_cg_syscall(&cgrp->bpf, atype, &ctx);
-	rcu_read_unlock_migrate();
+	ret = bpf_prog_run_array_cg_syscall(array, ctx);
+	mask = *ctx->resolve_ptr_regs;
+	if (unlikely(mask)) {
+		/* Fix up the registers holding offsets into scratch. */
+		kuser_space_start = (unsigned long)ctx->scratch;
 
-        // fix up the registers that contain kernel pointers
-        // we check that the region is valid _
-        #define RESOLVE_PTR_REG(REG_INDEX, REG_IDENT)                      \
-                if (((*resolve_ptr_regs) & ((__u8)1 << REG_INDEX)) != 0) { \
-                        *ctx.REG_IDENT += kuser_space_start;               \
-                }
-        RESOLVE_PTR_REG(0, arg0)
-        RESOLVE_PTR_REG(1, arg1)
-        RESOLVE_PTR_REG(2, arg2)
-        RESOLVE_PTR_REG(3, arg3)
-        RESOLVE_PTR_REG(4, arg4)
-        RESOLVE_PTR_REG(5, arg5)
-        RESOLVE_PTR_REG(6, ret)
+		#define RESOLVE_PTR_REG(REG_INDEX, REG_IDENT)              \
+			if ((mask & ((__u8)1 << REG_INDEX)) != 0) {        \
+				*ctx->REG_IDENT += kuser_space_start;      \
+			}
+		RESOLVE_PTR_REG(0, arg0)
+		RESOLVE_PTR_REG(1, arg1)
+		RESOLVE_PTR_REG(2, arg2)
+		RESOLVE_PTR_REG(3, arg3)
+		RESOLVE_PTR_REG(4, arg4)
+		RESOLVE_PTR_REG(5, arg5)
+		RESOLVE_PTR_REG(6, ret)
+		#undef RESOLVE_PTR_REG
 
-        /*
-         * The bitmask is shared across the entry hook, the exit hook, and
-         * every BPF_SYSCALL_AGAIN iteration. Clear it now that the fixups
-         * are applied, or a later hook invocation would re-add
-         * kuser_space_start to an already-resolved register.
-         */
-        *resolve_ptr_regs = 0;
+              /*
+               * Safe to skip when mask == 0 since mask was read from
+               * *resolve_ptr_regs after the last program returned, and
+               * nothing writes that byte between the read and here, so a
+               * zero mask means the byte is already zero and the store
+               * would be a no-op.
+               */
+		*ctx->resolve_ptr_regs = 0;
+	}
 
-        return ret;
+	return ret;
 }
 
-int __cgroup_bpf_run_filter_syscall_enter(
-        struct pt_regs *regs, 
-        unsigned int *nr, 
-        __u8 *resolve_ptr_regs
+static int __cgroup_bpf_run_filter_syscall_generic(
+        enum cgroup_bpf_attach_type atype,
+        struct bpf_cg_syscall_enter_kern *ctx
 ) {
-        return __cgroup_bpf_run_filter_syscall_generic(
-                CGROUP_SYSCALL_ENTER,
-                regs, 
-                nr,
-                resolve_ptr_regs
-        );
+	const struct bpf_prog_array *array;
+	int ret = BPF_SYSCALL_PASS;
+
+	/* Below stuff is LLM generated and this part I dont get that well. I think it's
+	 * just hoisting an array member check, wehich speeds things up in the non hotpath.
+	 * cgroup_bpf_enabled_key is global, so attaching one EPS program to one
+	 * cgroup turns this hook on for every task on the machine. Test for an
+	 * empty effective array BEFORE doing any work: the ctx is already built
+	 * by the caller, but bpf_set_run_ctx() and the pointer-fixup block are
+	 * not worth paying for a cgroup with nothing attached.
+	 *
+	 * The lock covers task_dfl_cgroup() as well -- it is an rcu_dereference
+	 * of task->cgroups, so it must not be hoisted out of the read-side
+	 * critical section. The migrate_disable() half is required by
+	 * bpf_prog_run().
+	 *
+	 * array is never NULL: cgroup_bpf_inherit() always installs one, using
+	 * bpf_empty_prog_array (items[0].prog == NULL) when nothing is attached.
+	 */
+	rcu_read_lock_dont_migrate();
+	array = rcu_dereference(task_dfl_cgroup(current)->bpf.effective[atype]);
+	// i dont know if unlikelying this is fair or not.
+	if (!READ_ONCE(array->items[0].prog)) {
+		rcu_read_unlock_migrate();
+		return BPF_SYSCALL_PASS;
+	}
+	ret = eps_run_hooks(array, ctx);
+	rcu_read_unlock_migrate();
+
+	return ret;
+}
+
+int __cgroup_bpf_run_filter_syscall_enter(struct bpf_cg_syscall_enter_kern *ctx)
+{
+        return __cgroup_bpf_run_filter_syscall_generic(CGROUP_SYSCALL_ENTER, ctx);
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_syscall_enter);
 
-int __cgroup_bpf_run_filter_syscall_exit(
-        struct pt_regs *regs, 
-        unsigned int *nr,
-        __u8 *resolve_ptr_regs
-) {
-        return __cgroup_bpf_run_filter_syscall_generic(
-                CGROUP_SYSCALL_EXIT,
-                regs, 
-                nr,
-                resolve_ptr_regs
-        );
+int __cgroup_bpf_run_filter_syscall_exit(struct bpf_cg_syscall_enter_kern *ctx)
+{
+        return __cgroup_bpf_run_filter_syscall_generic(CGROUP_SYSCALL_EXIT, ctx);
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_syscall_exit);
 
