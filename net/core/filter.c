@@ -9474,22 +9474,35 @@ static bool sock_addr_is_valid_access(int off, int size,
 	return true;
 }
 
+#define CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(name, F, S) \
+	case offsetof(struct bpf_cg_syscall_##name, F): \
+		if ((S) != sizeof_field(struct bpf_cg_syscall_##name, F)) \
+			return false; \
+		break;
 
 static bool cg_syscall_is_valid_access(int off, int size,
 				       enum bpf_access_type type,
 				       const struct bpf_prog *prog,
 				       struct bpf_insn_access_aux *info)
 {
-	/*
-	 * TODO: still permissive and does not enforce per-field widths or
-	 * reject writes to fields that should be read-only.
-	 * This function is important and the current implementatiuon is just patchwork
-	 * at best and should be trated like that.
-	 */
-	if (off < 0 || size <= 0)
+	if (off < 0 || off >= sizeof(struct bpf_cg_syscall_enter))
 		return false;
-	if (off > (int)sizeof(struct bpf_cg_syscall_enter) - size)
-		return false;
+
+	switch (off) {
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, nr, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg0, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg1, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg2, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg3, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg4, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg5, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, ret, size);
+		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, resolve_ptr_regs, size);
+		case bpf_ctx_range(struct bpf_cg_syscall_enter, scratch):
+			return true;
+		default:
+			return false;
+	}
 
 	return true;
 }
