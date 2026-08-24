@@ -945,6 +945,11 @@ static bool bpf_d_path_allowed(const struct bpf_prog *prog)
 	    prog->expected_attach_type == BPF_TRACE_ITER)
 		return true;
 
+	if (prog->type == BPF_PROG_TYPE_CGROUP_SYSCALL &&
+		(prog->expected_attach_type == BPF_CGROUP_SYSCALL_ENTER ||
+		 prog->expected_attach_type == BPF_CGROUP_SYSCALL_EXIT))
+		return true;
+
 	if (prog->type == BPF_PROG_TYPE_LSM)
 		return bpf_lsm_is_sleepable_hook(prog->aux->attach_btf_id);
 
@@ -954,7 +959,7 @@ static bool bpf_d_path_allowed(const struct bpf_prog *prog)
 
 BTF_ID_LIST_SINGLE(bpf_d_path_btf_ids, struct, path)
 
-static const struct bpf_func_proto bpf_d_path_proto = {
+const struct bpf_func_proto bpf_d_path_proto = {
 	.func		= bpf_d_path,
 	.gpl_only	= false,
 	.ret_type	= RET_INTEGER,
