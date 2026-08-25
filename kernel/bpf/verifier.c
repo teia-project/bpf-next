@@ -11044,6 +11044,7 @@ enum special_kfunc_type {
 	KF_bpf_session_is_return,
 	KF_bpf_stream_vprintk,
 	KF_bpf_stream_print_stack,
+	KF_bpf_syscall_get_scratch,
 };
 
 BTF_ID_LIST(special_kfunc_list)
@@ -11141,6 +11142,7 @@ BTF_ID_UNUSED
 #endif
 BTF_ID(func, bpf_stream_vprintk)
 BTF_ID(func, bpf_stream_print_stack)
+BTF_ID(func, bpf_syscall_get_scratch)
 
 static bool is_bpf_obj_new_kfunc(u32 func_id)
 {
@@ -11237,7 +11239,8 @@ get_kfunc_ptr_arg_type(struct bpf_verifier_env *env, struct bpf_func_state *call
 
 	if (meta->func_id == special_kfunc_list[KF_bpf_cast_to_kern_ctx] ||
 	    meta->func_id == special_kfunc_list[KF_bpf_session_is_return] ||
-	    meta->func_id == special_kfunc_list[KF_bpf_session_cookie])
+	    meta->func_id == special_kfunc_list[KF_bpf_session_cookie] ||
+	    meta->func_id == special_kfunc_list[KF_bpf_syscall_get_scratch])
 		return KF_ARG_PTR_TO_CTX;
 
 	if (arg + 1 < nargs &&
@@ -12817,6 +12820,10 @@ static int check_special_kfunc(struct bpf_verifier_env *env, struct bpf_kfunc_ca
 		regs[BPF_REG_0].type = PTR_TO_BTF_ID | PTR_TRUSTED;
 		regs[BPF_REG_0].btf = desc_btf;
 		regs[BPF_REG_0].btf_id = meta->ret_btf_id;
+	} else if (meta->func_id == special_kfunc_list[KF_bpf_syscall_get_scratch]) {
+		mark_reg_known_zero(env, regs, BPF_REG_0);
+		regs[BPF_REG_0].type = PTR_TO_MEM;
+		regs[BPF_REG_0].mem_size = sizeof_field(struct bpf_cg_syscall_enter_kern, scratch);
 	} else if (meta->func_id == special_kfunc_list[KF_bpf_rdonly_cast]) {
 		ret_t = btf_type_by_id(desc_btf, meta->arg_constant.value);
 		if (!ret_t) {
