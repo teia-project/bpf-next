@@ -56,7 +56,8 @@ BPF_PROG_TYPE(BPF_PROG_TYPE_CGROUP_SYSCTL, cg_sysctl,
 	      struct bpf_sysctl, struct bpf_sysctl_kern)
 BPF_PROG_TYPE(BPF_PROG_TYPE_CGROUP_SOCKOPT, cg_sockopt,
 	      struct bpf_sockopt, struct bpf_sockopt_kern)
-BPF_PROG_TYPE(BPF_PROG_TYPE_CGROUP_SYSCALL, cg_syscall, __u64, u64)
+BPF_PROG_TYPE(BPF_PROG_TYPE_CGROUP_SYSCALL, cg_syscall,
+	      struct bpf_cg_syscall_enter, struct bpf_cg_syscall_enter_kern)
 #endif
 #ifdef CONFIG_BPF_LIRC_MODE2
 BPF_PROG_TYPE(BPF_PROG_TYPE_LIRC_MODE2, lirc_mode2,

@@ -3,6 +3,7 @@
 
 #include <linux/linkage.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/eps.h>
 #include <linux/filter.h>
 #include <linux/sys.h>
 #include <linux/cache.h>
@@ -63,39 +64,35 @@ long x32_sys_call(const struct pt_regs *regs, unsigned int nr)
  */
 #define EPS_SYSCALL_AGAIN_MAX 1024
 
-static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
+/*
+ * Slow path: at least one EPS program is attached somewhere on the system.
+ *
+ * Kept out of line so the EPS context never lands in do_syscall_64()'s frame.
+ * The context is now just the register aliases and the snapshot window --
+ * argument data lives in per-task snapshots taken by bpf_eps_watch(), not in a
+ * fixed buffer carried on the kernel stack of every syscall.
+ */
+static noinline bool do_syscall_x64_eps(struct pt_regs *regs, int nr)
 {
-	/*
-	 * Convert negative numbers to very high and thus out of range
-	 * numbers for comparisons.
-	 */
 	unsigned int unr;
-
 	bool ret = false;
-	__u8 resolve_ptr_regs = 0;
 	int enter_ret = BPF_SYSCALL_PASS;
 	bool eps_enter = cgroup_bpf_enabled(CGROUP_SYSCALL_ENTER);
 	bool eps_exit = cgroup_bpf_enabled(CGROUP_SYSCALL_EXIT);
-	struct bpf_cg_syscall_enter_kern eps_ctx;
-	if (eps_enter || eps_exit) {
-		eps_ctx.nr = (unsigned int *)&nr;
+	struct bpf_cg_syscall_enter_kern eps_ctx = {};
+
+	eps_ctx.nr = (unsigned int *)&nr;
 #ifdef CONFIG_X86_64
-		eps_ctx.arg0 = &regs->di;
-		eps_ctx.arg1 = &regs->si;
-		eps_ctx.arg2 = &regs->dx;
-		eps_ctx.arg3 = &regs->r10;
-		eps_ctx.arg4 = &regs->r8;
-		eps_ctx.arg5 = &regs->r9;
-		eps_ctx.ret  = &regs->ax;
+	eps_ctx.arg0 = &regs->di;
+	eps_ctx.arg1 = &regs->si;
+	eps_ctx.arg2 = &regs->dx;
+	eps_ctx.arg3 = &regs->r10;
+	eps_ctx.arg4 = &regs->r8;
+	eps_ctx.arg5 = &regs->r9;
+	eps_ctx.ret  = &regs->ax;
 #else
 #error unsupported arch for EPS
 #endif
-		eps_ctx.resolve_ptr_regs = &resolve_ptr_regs;
-
-		current->kuser_space_start = (unsigned long)&eps_ctx.scratch[0];
-		current->kuser_space_end = current->kuser_space_start +
-					   sizeof(eps_ctx.scratch);
-	}
 
 	if (eps_enter)
 		enter_ret = __cgroup_bpf_run_filter_syscall_enter(&eps_ctx);
@@ -140,12 +137,36 @@ static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
 		}
 	}
 
-	if (eps_enter || eps_exit) {
-		current->kuser_space_start = 0;
-		current->kuser_space_end = 0;
-	}
+	/*
+	 * Push any output the exit hook staged, then drop this syscall's
+	 * snapshots. The buffers stay with the task, so a process making the
+	 * same call in a loop allocates once, not per call.
+	 */
+	eps_flush_out();
+	eps_watch_reset();
 
 	return ret;
+}
+
+static __always_inline bool do_syscall_x64(struct pt_regs *regs, int nr)
+{
+	/*
+	 * Convert negative numbers to very high and thus out of range
+	 * numbers for comparisons.
+	 */
+	unsigned int unr;
+
+	if (unlikely(cgroup_bpf_enabled(CGROUP_SYSCALL_ENTER) ||
+		     cgroup_bpf_enabled(CGROUP_SYSCALL_EXIT)))
+		return do_syscall_x64_eps(regs, nr);
+
+	unr = nr;
+	if (likely(unr < NR_syscalls)) {
+		unr = array_index_nospec(unr, NR_syscalls);
+		regs->ax = x64_sys_call(regs, unr);
+		return true;
+	}
+	return false;
 }
 
 static __always_inline bool do_syscall_x32(struct pt_regs *regs, int nr)

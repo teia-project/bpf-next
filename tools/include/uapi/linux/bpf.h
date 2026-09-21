@@ -6140,6 +6140,9 @@ union bpf_attr {
 	FN(user_ringbuf_drain, 209, ##ctx)		\
 	FN(cgrp_storage_get, 210, ##ctx)		\
 	FN(cgrp_storage_delete, 211, ##ctx)		\
+	FN(eps_watch, 212, ##ctx)			\
+	FN(eps_select, 213, ##ctx)			\
+	FN(eps_stage_out, 214, ##ctx)			\
 	/* This helper list is effectively frozen. If you are trying to	\
 	 * add a new helper, you should add a kfunc instead which has	\
 	 * less stability guarantees. See Documentation/bpf/kfuncs.rst	\
@@ -6921,32 +6924,65 @@ struct bpf_sock_addr {
 
 /*
  * Return values for BPF_PROG_TYPE_CGROUP_SYSCALL (EPS) programs. A single
- * 0..3 space is shared across both hooks (the verifier reserves this range).
- * The entry hook honors {PASS, EXIT} anything else defaults to PASS. The exit
- * hook honors {CONTINUE, AGAIN} anything else defaults to CONTINUE.
+ * 0..4 space is shared across both hooks (the verifier reserves this range).
+ * The entry hook honors {PASS, EXIT, RESNAP}; anything else defaults to PASS.
+ * The exit hook honors {CONTINUE, AGAIN}; anything else defaults to CONTINUE.
  */
 enum {
 	BPF_SYSCALL_PASS	= 0,	/* entry: proceed with the system call */
 	BPF_SYSCALL_EXIT	= 1,	/* entry: skip the syscall, return to userspace */
 	BPF_SYSCALL_CONTINUE	= 2,	/* exit:  return to userspace */
 	BPF_SYSCALL_AGAIN	= 3,	/* exit:  re-invoke the system call body */
+	BPF_SYSCALL_RESNAP	= 4,	/*
+					 * entry: a bpf_eps_watch() could not be
+					 * serviced without faulting. Take the
+					 * snapshot outside the program and run
+					 * the program again. See bpf_eps_watch().
+					 */
 };
 
+/* Flags for bpf_eps_watch(). Kept in sync with EPS_WATCH_* in linux/eps.h. */
+enum {
+	BPF_EPS_WATCH_EAGER	= 0,	/*
+					 * Snapshot the range now. The program
+					 * decides on the snapshot, before the
+					 * syscall body runs, and the body is
+					 * later handed the same bytes.
+					 */
+	BPF_EPS_WATCH_LAZY	= 1,	/*
+					 * Do not snapshot. Run the transfer
+					 * hook when the body copies this range
+					 * and let it rewrite the kernel-side
+					 * destination in place. For bulk data a
+					 * policy does not gate on.
+					 */
+};
+
+/*
+ * Context for BPF_PROG_TYPE_CGROUP_SYSCALL.
+ *
+ * Pointer arguments are never redirected: they keep their user addresses for
+ * the whole syscall, so every uaccess fast path (access_ok(),
+ * user_access_begin(), masked access) works on them unmodified. To look at
+ * what a pointer argument refers to, call bpf_eps_watch(), which copies that
+ * user range into kernel memory and exposes it here as [snap, snap_end).
+ *
+ * @snap is bounds-checked like a packet pointer: compare against @snap_end
+ * before dereferencing, and note that any bpf_eps_watch()/bpf_eps_select()
+ * call invalidates pointers derived from it.
+ *
+ * Pointers found inside a snapshot can be watched in turn, which is how an
+ * argument graph deeper than one level is walked.
+ */
 struct bpf_cg_syscall_enter {
 	unsigned int nr;
 	// these are the syscall arguments, e.g. in x64 this would be
 	// rdi, rsi, rdx, r10, r8, r9, rax.
 	unsigned long arg0, arg1, arg2, arg3, arg4, arg5, ret;
-	// Linux has at most 7 arg registers + 2 return registers. (we just have
-	// one ret register). Set the nth bit to 1 to resolve the offset into
-	// scratch stored in this register to be a true pointer
-	__u8 resolve_ptr_regs;
-        __u8 _padding[7];
-	// 4096 bytes of (protected) scratch memory exposed to the ebpf program
-	// we have to convert offsets into this scratch to actual pointers
-	// after we return control to the kernel, to do this we use
-	// `resolve_ptr_regs`.
-	char scratch[4096];
+	__bpf_md_ptr(void *, snap);
+	__bpf_md_ptr(void *, snap_end);
+	__u32 snap_len;		/* bytes in the selected snapshot */
+	__u32 snap_off;		/* @snap's offset within the watched range */
 };
 
 /* User bpf_sock_ops struct to access socket values and specify request ops

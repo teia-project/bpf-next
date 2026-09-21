@@ -12,6 +12,7 @@
 #include <linux/scatterlist.h>
 #include <linux/instrumented.h>
 #include <linux/iov_iter.h>
+#include <linux/eps.h>
 
 static __always_inline
 size_t copy_to_user_iter(void __user *iter_to, size_t progress,
@@ -66,6 +67,14 @@ size_t copy_from_user_iter(void __user *iter_from, size_t progress,
 	instrument_copy_from_user_before(to, iter_from, len);
 	res = raw_copy_from_user(to, iter_from, len);
 	instrument_copy_from_user_after(to, iter_from, len, res);
+
+	/*
+	 * EPS: iterator payloads are copied with raw_copy_from_user() rather
+	 * than copy_from_user(), so replay here too. This is the second level
+	 * of a readv/writev argument graph -- the buffers the iovecs point at.
+	 */
+	if (!res && unlikely(eps_watch_active()))
+		eps_replay_from_user(to, iter_from, len);
 
 	return res;
 }
@@ -1272,6 +1281,9 @@ uaccess_end:
 static __noclone int copy_iovec_from_user(struct iovec *iov,
 		const struct iovec __user *uiov, unsigned long nr_segs)
 {
+	struct iovec *iov0 = iov;
+	const struct iovec __user *uiov0 = uiov;
+	unsigned long nr_segs0 = nr_segs;
 	int ret = -EFAULT;
 
 	if (!user_access_begin(uiov, nr_segs * sizeof(*uiov)))
@@ -1298,6 +1310,19 @@ static __noclone int copy_iovec_from_user(struct iovec *iov,
 	ret = 0;
 uaccess_end:
 	user_access_end();
+	/*
+	 * EPS: the iovec array is read with the batched masked-access idiom
+	 * rather than copy_from_user(), so the generic replay hook in
+	 * _inline_copy_from_user() never sees it. Restore it here instead.
+	 * This is the first level of every readv/writev/sendmsg argument
+	 * graph, so a program that inspected it has to be looking at what the
+	 * body then acts on. The native struct iovec has the same layout as
+	 * its user counterpart, so a flat replay is exact; the compat variant
+	 * below re-packs as it reads and is not covered (EPS is x86-64 native
+	 * only, and the compat syscall paths bypass its hooks entirely).
+	 */
+	if (!ret && unlikely(eps_watch_active()))
+		eps_replay_from_user(iov0, uiov0, nr_segs0 * sizeof(*uiov0));
 	return ret;
 }
 

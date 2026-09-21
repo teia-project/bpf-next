@@ -14,6 +14,7 @@
 #include <linux/string.h>
 #include <linux/bpf.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/eps.h>
 #include <linux/bpf_lsm.h>
 #include <linux/bpf_verifier.h>
 #include <net/sock.h>
@@ -363,6 +364,7 @@ static void cgroup_bpf_release(struct work_struct *work)
 			}
 			kfree(pl);
 			static_branch_dec(&cgroup_bpf_enabled_key[atype]);
+			eps_key_update(atype, -1);
 		}
 		old_array = rcu_dereference_protected(
 				cgrp->bpf.effective[atype],
@@ -913,6 +915,7 @@ static int __cgroup_bpf_attach(struct cgroup *cgrp,
 		bpf_prog_put(old_prog);
 	} else {
 		static_branch_inc(&cgroup_bpf_enabled_key[atype]);
+		eps_key_update(atype, 1);
 	}
 	bpf_cgroup_storages_link(new_storage, cgrp, type);
 	return 0;
@@ -1223,6 +1226,7 @@ static int __cgroup_bpf_detach(struct cgroup *cgrp, struct bpf_prog *prog,
 		bpf_prog_put(old_prog);
 	}
 	static_branch_dec(&cgroup_bpf_enabled_key[atype]);
+	eps_key_update(atype, -1);
 	return 0;
 }
 
@@ -2242,45 +2246,6 @@ int __cgroup_bpf_run_filter_getsockopt_kern(struct sock *sk, int level,
 #endif
 
 
-static noinline int eps_run_hooks(const struct bpf_prog_array *array,
-				  struct bpf_cg_syscall_enter_kern *ctx)
-{
-	unsigned long kuser_space_start;
-	__u8 mask;
-	int ret;
-
-	ret = bpf_prog_run_array_cg_syscall(array, ctx);
-	mask = *ctx->resolve_ptr_regs;
-	if (unlikely(mask)) {
-		/* Fix up the registers holding offsets into scratch. */
-		kuser_space_start = (unsigned long)ctx->scratch;
-
-		#define RESOLVE_PTR_REG(REG_INDEX, REG_IDENT)              \
-			if ((mask & ((__u8)1 << REG_INDEX)) != 0) {        \
-				*ctx->REG_IDENT += kuser_space_start;      \
-			}
-		RESOLVE_PTR_REG(0, arg0)
-		RESOLVE_PTR_REG(1, arg1)
-		RESOLVE_PTR_REG(2, arg2)
-		RESOLVE_PTR_REG(3, arg3)
-		RESOLVE_PTR_REG(4, arg4)
-		RESOLVE_PTR_REG(5, arg5)
-		RESOLVE_PTR_REG(6, ret)
-		#undef RESOLVE_PTR_REG
-
-              /*
-               * Safe to skip when mask == 0 since mask was read from
-               * *resolve_ptr_regs after the last program returned, and
-               * nothing writes that byte between the read and here, so a
-               * zero mask means the byte is already zero and the store
-               * would be a no-op.
-               */
-		*ctx->resolve_ptr_regs = 0;
-	}
-
-	return ret;
-}
-
 static int __cgroup_bpf_run_filter_syscall_generic(
         enum cgroup_bpf_attach_type atype,
         struct bpf_cg_syscall_enter_kern *ctx
@@ -2311,21 +2276,57 @@ static int __cgroup_bpf_run_filter_syscall_generic(
 		rcu_read_unlock_migrate();
 		return BPF_SYSCALL_PASS;
 	}
-	ret = eps_run_hooks(array, ctx);
+	ret = bpf_prog_run_array_cg_syscall(array, ctx);
 	rcu_read_unlock_migrate();
 
 	return ret;
 }
 
+/*
+ * Run a hook, servicing any snapshot the program asked for but that could not
+ * be taken from inside it.
+ *
+ * bpf_eps_watch() runs with migration disabled under RCU, so it can neither
+ * allocate nor fault. When a watched range needs either, it is recorded and the
+ * program returns BPF_SYSCALL_RESNAP; here -- outside the RCU section, in a
+ * context where sleeping is fine -- the snapshot is taken and the program runs
+ * again, so it sees the data and reaches its decision before the syscall body
+ * starts. One round trip per level that has to fault; a resident range that
+ * already has a buffer needs none.
+ */
+static int eps_run_hook(enum cgroup_bpf_attach_type atype,
+			struct bpf_cg_syscall_enter_kern *ctx, int on_error)
+{
+	int iters = 0;
+	int ret;
+
+	if (unlikely(eps_watch_set_ensure()))
+		return on_error;
+
+	for (;;) {
+		ret = __cgroup_bpf_run_filter_syscall_generic(atype, ctx);
+		if (ret != BPF_SYSCALL_RESNAP)
+			return ret;
+
+		/*
+		 * Bounded by the number of watches a program can hold, so a
+		 * program that keeps asking for a snapshot it never gets
+		 * cannot spin here.
+		 */
+		if (++iters > EPS_WATCH_MAX || eps_service_pending())
+			return on_error;
+	}
+}
+
 int __cgroup_bpf_run_filter_syscall_enter(struct bpf_cg_syscall_enter_kern *ctx)
 {
-        return __cgroup_bpf_run_filter_syscall_generic(CGROUP_SYSCALL_ENTER, ctx);
+	return eps_run_hook(CGROUP_SYSCALL_ENTER, ctx, BPF_SYSCALL_PASS);
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_syscall_enter);
 
 int __cgroup_bpf_run_filter_syscall_exit(struct bpf_cg_syscall_enter_kern *ctx)
 {
-        return __cgroup_bpf_run_filter_syscall_generic(CGROUP_SYSCALL_EXIT, ctx);
+	return eps_run_hook(CGROUP_SYSCALL_EXIT, ctx, BPF_SYSCALL_CONTINUE);
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_syscall_exit);
 

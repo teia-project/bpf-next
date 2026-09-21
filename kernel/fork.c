@@ -101,6 +101,7 @@
 #include <linux/io_uring.h>
 #include <linux/io_uring_types.h>
 #include <linux/bpf.h>
+#include <linux/eps.h>
 #include <linux/stackprotector.h>
 #include <linux/user_events.h>
 #include <linux/iommu.h>
@@ -535,6 +536,7 @@ void free_task(struct task_struct *tsk)
 #endif
 	release_user_cpus_ptr(tsk);
 	scs_release(tsk);
+	eps_watch_set_free(tsk);
 
 #ifndef CONFIG_THREAD_INFO_IN_TASK
 	/*
@@ -2226,6 +2228,15 @@ __latent_entropy struct task_struct *copy_process(
 #ifdef CONFIG_BPF_SYSCALL
 	RCU_INIT_POINTER(p->bpf_storage, NULL);
 	p->bpf_ctx = NULL;
+#endif
+#ifdef CONFIG_CGROUP_BPF
+	/*
+	 * EPS snapshots belong to the syscall that took them. dup_task_struct()
+	 * copied the parent's pointer, which would hand the child both a live
+	 * alias of the parent's buffers and a set of watches that were never
+	 * its own; the child starts with none.
+	 */
+	p->eps_watch = NULL;
 #endif
 
 	unwind_task_init(p);

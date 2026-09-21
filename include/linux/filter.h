@@ -1597,13 +1597,23 @@ struct bpf_sock_addr_kern {
 };
 
 
+/*
+ * Kernel-side EPS context. The register pointers alias the task's pt_regs, so
+ * a program writing ctx->argN writes the real argument register.
+ *
+ * @snap/@snap_end bound the snapshot currently selected by bpf_eps_watch() or
+ * bpf_eps_select(); both are NULL until the program watches something. The
+ * snapshots themselves live in current->eps_watch and outlive the hook, since
+ * the syscall body replays from them.
+ */
 struct bpf_cg_syscall_enter_kern {
 	unsigned int *nr;
 	unsigned long *arg0, *arg1, *arg2, *arg3, *arg4, *arg5, *ret;
-        __u8 *resolve_ptr_regs;
-	u64 tmp_reg;
-	// not a pointer.
-	char scratch[4096];
+	void *snap;
+	void *snap_end;
+	u32 snap_len;
+	u32 snap_off;
+	u64 tmp_reg;	/* spill slot used by the ctx-write conversion */
 };
 
 struct bpf_sock_ops_kern {

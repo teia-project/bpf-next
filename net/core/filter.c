@@ -8138,6 +8138,10 @@ static const struct bpf_func_proto bpf_tcp_raw_check_syncookie_ipv6_proto = {
 bool bpf_helper_changes_pkt_data(enum bpf_func_id func_id)
 {
 	switch (func_id) {
+	/* These move the EPS snapshot window, invalidating pointers into it. */
+	case BPF_FUNC_eps_watch:
+	case BPF_FUNC_eps_select:
+	case BPF_FUNC_eps_stage_out:
 	case BPF_FUNC_clone_redirect:
 	case BPF_FUNC_l3_csum_replace:
 	case BPF_FUNC_l4_csum_replace:
@@ -8311,9 +8315,27 @@ cg_syscall_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 	switch (func_id) {
 	case BPF_FUNC_get_current_uid_gid:
 		return &bpf_get_current_uid_gid_proto;
+	case BPF_FUNC_eps_watch:
+		return &bpf_eps_watch_proto;
+	case BPF_FUNC_eps_select:
+		return &bpf_eps_select_proto;
+	case BPF_FUNC_eps_stage_out:
+		return &bpf_eps_stage_out_proto;
+	/*
+	 * EPS programs do not touch user memory. Everything they inspect comes
+	 * from bpf_eps_watch(), which snapshots a range into kernel memory and
+	 * guarantees the syscall body is handed those same bytes -- so there is
+	 * no window between the check and the use. Leaving the probe helpers
+	 * available would reintroduce exactly the race the snapshot closes, and
+	 * bpf_base_func_proto() hands out the read side under CAP_PERFMON,
+	 * which CAP_SYS_ADMIN already satisfies. Deny them explicitly.
+	 */
+	case BPF_FUNC_probe_read_user:
+	case BPF_FUNC_probe_read_user_str:
+	case BPF_FUNC_probe_read_kernel:
+	case BPF_FUNC_probe_read_kernel_str:
 	case BPF_FUNC_probe_write_user:
-		return security_locked_down(LOCKDOWN_BPF_WRITE_USER) < 0 ?
-			NULL : &bpf_probe_write_user_proto;
+		return NULL;
 	default:
 		return bpf_base_func_proto(func_id, prog);
 	}
@@ -9497,11 +9519,30 @@ static bool cg_syscall_is_valid_access(int off, int size,
 		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg4, size);
 		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, arg5, size);
 		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, ret, size);
-		CG_SYSCALL_FIELD_FULL_WIDTH_ACCESS_ONLY(enter, resolve_ptr_regs, size);
-		case bpf_ctx_range(struct bpf_cg_syscall_enter, scratch):
-			return true;
-		default:
+	/*
+	 * The snapshot window. Handed out as packet pointers so the program
+	 * bounds-checks it against snap_end the same way a network program
+	 * checks data_end, and so the verifier invalidates derived pointers
+	 * across the calls that move the window (see
+	 * bpf_helper_changes_pkt_data()).
+	 */
+	case offsetof(struct bpf_cg_syscall_enter, snap):
+		if (type != BPF_READ || size != sizeof(__u64))
 			return false;
+		info->reg_type = PTR_TO_PACKET;
+		break;
+	case offsetof(struct bpf_cg_syscall_enter, snap_end):
+		if (type != BPF_READ || size != sizeof(__u64))
+			return false;
+		info->reg_type = PTR_TO_PACKET_END;
+		break;
+	case offsetof(struct bpf_cg_syscall_enter, snap_len):
+	case offsetof(struct bpf_cg_syscall_enter, snap_off):
+		if (type != BPF_READ || size != sizeof(__u32))
+			return false;
+		break;
+	default:
+		return false;
 	}
 
 	return true;
@@ -10696,26 +10737,27 @@ static u32 cg_syscall_convert_ctx_access(enum bpf_access_type access_type,
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, arg4, arg4);
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, arg5, arg5);
 				CG_SYSCALL_FIELD_RW_ACCESS(enter, ret, ret);
-				CG_SYSCALL_FIELD_RW_ACCESS(enter, resolve_ptr_regs, resolve_ptr_regs);
-				case bpf_ctx_range(struct bpf_cg_syscall_enter, scratch): {
-						/*
-						 * Scratch is now "inlined" into the kern ctx, so no need to do a ptr chase to do any lookup
-						 * Transfer at the program's actual access width
-						 * (BPF_SIZE), so a coalesced u16/u32/u64 access
-						 * is not truncated to its low byte.
-						 */
-						int koff = offsetof(struct bpf_cg_syscall_enter_kern, scratch)
-							 + si->off
-							 - offsetof(struct bpf_cg_syscall_enter, scratch[0]);
-
-						if (access_type == BPF_READ) {
-							*insn++ = BPF_LDX_MEM(BPF_SIZE(si->code),
-									si->dst_reg, si->src_reg, koff);
-						} else if (access_type == BPF_WRITE) {
-							*insn++ = BPF_EMIT_STORE(BPF_SIZE(si->code), si, koff);
-						}
-						break;
-					}
+			/*
+			 * Unlike nr/argN, which alias pt_regs and so need a
+			 * pointer chase, the window fields live directly in the
+			 * kern ctx and load in a single insn.
+			 */
+			case offsetof(struct bpf_cg_syscall_enter, snap):
+				*insn++ = BPF_LDX_MEM(BPF_DW, si->dst_reg, si->src_reg,
+					offsetof(struct bpf_cg_syscall_enter_kern, snap));
+				break;
+			case offsetof(struct bpf_cg_syscall_enter, snap_end):
+				*insn++ = BPF_LDX_MEM(BPF_DW, si->dst_reg, si->src_reg,
+					offsetof(struct bpf_cg_syscall_enter_kern, snap_end));
+				break;
+			case offsetof(struct bpf_cg_syscall_enter, snap_len):
+				*insn++ = BPF_LDX_MEM(BPF_W, si->dst_reg, si->src_reg,
+					offsetof(struct bpf_cg_syscall_enter_kern, snap_len));
+				break;
+			case offsetof(struct bpf_cg_syscall_enter, snap_off):
+				*insn++ = BPF_LDX_MEM(BPF_W, si->dst_reg, si->src_reg,
+					offsetof(struct bpf_cg_syscall_enter_kern, snap_off));
+				break;
 			}
 			break;
 		default:
@@ -11507,10 +11549,24 @@ const struct bpf_prog_ops cg_sock_addr_prog_ops = {
 };
 
 
+/*
+ * A program that writes through ctx->snap sets env->seen_direct_write, which
+ * makes the verifier ask for a prologue. Packet programs use one to pull data
+ * in before a direct write; an EPS snapshot is a plain kernel buffer the ctx
+ * already points at, so there is nothing to prepare -- same situation as
+ * cg_sockopt_get_prologue().
+ */
+static int cg_syscall_get_prologue(struct bpf_insn *insn_buf, bool direct_write,
+				   const struct bpf_prog *prog)
+{
+	return 0;
+}
+
 const struct bpf_verifier_ops cg_syscall_verifier_ops = {
 	.get_func_proto     = cg_syscall_func_proto,
 	.is_valid_access    = cg_syscall_is_valid_access,
 	.convert_ctx_access = cg_syscall_convert_ctx_access,
+	.gen_prologue       = cg_syscall_get_prologue,
 };
 
 const struct bpf_prog_ops cg_syscall_prog_ops = {

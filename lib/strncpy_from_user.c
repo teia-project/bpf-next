@@ -5,6 +5,7 @@
 #include <linux/kasan-checks.h>
 #include <linux/thread_info.h>
 #include <linux/uaccess.h>
+#include <linux/eps.h>
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/mm.h>
@@ -123,16 +124,18 @@ long strncpy_from_user(char *dst, const char __user *src, long count)
 	kasan_check_write(dst, count);
 	check_object_size(dst, count, false);
 
+	/*
+	 * EPS: serve the string straight from the entry program's snapshot when
+	 * it covers a NUL. The body then sees the exact path the program
+	 * validated. A watch that stops short of the terminator does not cover
+	 * the string, and falls through to the ordinary copy below.
+	 */
+	if (unlikely(eps_watch_active())) {
+		long retval = eps_replay_strncpy(dst, src, count);
 
-        if (kuser_access_ok(src, count)) {
-                for (long i = 0; i < count; ++i) {
-                        dst[i] = src[i];
-                        if (!src[i]) {
-                                return i;
-                        }
-                }
-                return count;
-        }
+		if (retval != EPS_REPLAY_MISS)
+			return retval;
+	}
 
 	if (can_do_masked_user_access()) {
 		long retval;

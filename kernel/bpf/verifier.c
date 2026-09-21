@@ -4627,6 +4627,12 @@ static bool may_access_direct_pkt_data(struct bpf_verifier_env *env,
 		return true;
 
 	case BPF_PROG_TYPE_CGROUP_SOCKOPT:
+	/*
+	 * EPS exposes an argument snapshot as [ctx->snap, ctx->snap_end).
+	 * Programs read it to decide policy and write it to rewrite an
+	 * argument before the syscall body is handed the same bytes.
+	 */
+	case BPF_PROG_TYPE_CGROUP_SYSCALL:
 		if (t == BPF_WRITE)
 			env->seen_direct_write = true;
 
@@ -16376,7 +16382,8 @@ static bool return_retval_range(struct bpf_verifier_env *env, struct bpf_retval_
 	case BPF_PROG_TYPE_CGROUP_SOCKOPT:
 		break;
 	case BPF_PROG_TYPE_CGROUP_SYSCALL:
-		*range = retval_range(0, 3);
+		/* PASS, EXIT, CONTINUE, AGAIN, RESNAP */
+		*range = retval_range(0, 4);
 		break;
 	case BPF_PROG_TYPE_RAW_TRACEPOINT:
 		if (!env->prog->aux->attach_btf_id)

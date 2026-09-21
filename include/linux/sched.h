@@ -63,6 +63,7 @@ struct bpf_run_ctx;
 struct bpf_net_context;
 struct capture_control;
 struct cfs_rq;
+struct eps_watch_set;
 struct fs_struct;
 struct futex_pi_state;
 struct io_context;
@@ -1637,10 +1638,14 @@ struct task_struct {
 	struct user_event_mm		*user_event_mm;
 #endif
 
-
-        // todo(oli): ifdef guard
-        unsigned long kuser_space_start;
-        unsigned long kuser_space_end;
+#ifdef CONFIG_CGROUP_BPF
+	/*
+	 * EPS argument snapshots for the syscall currently in flight. NULL
+	 * until this task first runs an EPS program that watches a range;
+	 * kept (with its snapshot buffers) for the task's lifetime after that.
+	 */
+	struct eps_watch_set		*eps_watch;
+#endif
 
 #ifdef CONFIG_UNWIND_USER
 	struct unwind_task_info		unwind_info;
